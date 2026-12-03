@@ -1,0 +1,177 @@
+MERGE INTO conformed.your_target_table AS target
+
+USING (
+
+    WITH scd2_merge_source AS (
+
+        -- 1. EXPIRE existing current records when hash changes
+        SELECT
+            s.*,
+            s.hashkey AS merge_key,
+            'EXPIRE' AS action_type
+
+        FROM (
+            SELECT
+                s.*,
+
+                SHA2(
+                    CONCAT_WS('|',
+                        COALESCE(CAST(EnrollmentPeriod AS STRING), ''),
+                        COALESCE(CAST(Division AS STRING), ''),
+                        COALESCE(CAST(YearGrade AS STRING), ''),
+                        COALESCE(CAST(Nationality AS STRING), ''),
+                        COALESCE(CAST(LocalExpat AS STRING), ''),
+                        COALESCE(CAST(OwnerName AS STRING), ''),
+                        COALESCE(CAST(LogicType AS STRING), ''),
+                        COALESCE(CAST(OwnerInitials AS STRING), ''),
+                        COALESCE(CAST(OwnerIsActive AS STRING), ''),
+                        COALESCE(CAST(EnrollmentYearKey AS STRING), '')
+                    ),
+                    256
+                ) AS hashkey,
+
+                SHA2(
+                    CONCAT_WS('|',
+                        COALESCE(CAST(Enquiries AS STRING), ''),
+                        COALESCE(CAST(Visits AS STRING), ''),
+                        COALESCE(CAST(Enrolled AS STRING), ''),
+                        COALESCE(CAST(Applications AS STRING), '')
+                    ),
+                    256
+                ) AS record_hash
+
+            FROM confirmed.your_source_table s
+        ) s
+
+        INNER JOIN conformed.your_target_table t
+            ON t.hashkey = s.hashkey
+           AND t.is_current = TRUE
+
+        WHERE NOT (t.record_hash <=> s.record_hash)
+
+
+        UNION ALL
+
+
+        -- 2. INSERT new records or changed records
+        SELECT
+            s.*,
+            CAST(NULL AS STRING) AS merge_key,
+            'INSERT' AS action_type
+
+        FROM (
+            SELECT
+                s.*,
+
+                SHA2(
+                    CONCAT_WS('|',
+                        COALESCE(CAST(EnrollmentPeriod AS STRING), ''),
+                        COALESCE(CAST(Division AS STRING), ''),
+                        COALESCE(CAST(YearGrade AS STRING), ''),
+                        COALESCE(CAST(Nationality AS STRING), ''),
+                        COALESCE(CAST(LocalExpat AS STRING), ''),
+                        COALESCE(CAST(OwnerName AS STRING), ''),
+                        COALESCE(CAST(LogicType AS STRING), ''),
+                        COALESCE(CAST(OwnerInitials AS STRING), ''),
+                        COALESCE(CAST(OwnerIsActive AS STRING), ''),
+                        COALESCE(CAST(EnrollmentYearKey AS STRING), '')
+                    ),
+                    256
+                ) AS hashkey,
+
+                SHA2(
+                    CONCAT_WS('|',
+                        COALESCE(CAST(Enquiries AS STRING), ''),
+                        COALESCE(CAST(Visits AS STRING), ''),
+                        COALESCE(CAST(Enrolled AS STRING), ''),
+                        COALESCE(CAST(Applications AS STRING), '')
+                    ),
+                    256
+                ) AS record_hash
+
+            FROM confirmed.your_source_table s
+        ) s
+
+        LEFT JOIN conformed.your_target_table t
+            ON t.hashkey = s.hashkey
+           AND t.is_current = TRUE
+
+        WHERE t.hashkey IS NULL
+           OR NOT (t.record_hash <=> s.record_hash)
+
+    )
+
+    SELECT * FROM scd2_merge_source
+
+) AS source
+
+ON target.hashkey = source.merge_key
+AND target.is_current = TRUE
+
+
+-- 3. Expire existing version
+WHEN MATCHED
+AND source.action_type = 'EXPIRE'
+THEN UPDATE SET
+
+    target.is_current = FALSE,
+    target.effective_end_date = CURRENT_TIMESTAMP(),
+    target.updated_at = CURRENT_TIMESTAMP()
+
+
+-- 4. Insert new version
+WHEN NOT MATCHED
+AND source.action_type = 'INSERT'
+THEN INSERT
+(
+    school_code,
+    enrollment_year,
+    enrollment_period,
+    division,
+    year_grade,
+    nationality,
+    local_expat,
+    owner_initials,
+    owner_name,
+    owner_is_active,
+    logic_type,
+    enrollment_year_key,
+    enquiries,
+    visits,
+    enrolled,
+    applications,
+    hashkey,
+    record_hash,
+    is_current,
+    effective_start_date,
+    effective_end_date,
+    created_at,
+    updated_at
+)
+
+VALUES
+(
+    source.school_code,
+    source.enrollment_year,
+    source.enrollment_period,
+    source.division,
+    source.year_grade,
+    source.nationality,
+    source.local_expat,
+    source.owner_initials,
+    source.owner_name,
+    source.owner_is_active,
+    source.logic_type,
+    source.enrollment_year_key,
+    source.enquiries,
+    source.visits,
+    source.enrolled,
+    source.applications,
+    source.hashkey,
+    source.record_hash,
+    TRUE,
+    CURRENT_TIMESTAMP(),
+    NULL,
+    CURRENT_TIMESTAMP(),
+    CURRENT_TIMESTAMP()
+);
