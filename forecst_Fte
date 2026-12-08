@@ -1,0 +1,117 @@
+
+WITH forecast_source AS (
+
+    -- Step 1: Aggregate Forecast data at weekly level
+    SELECT
+        CASE
+            WHEN SchoolCode IN ('CPU', 'CNY') THEN 'CHC'
+            WHEN SchoolCode IN ('HLT', 'HSK', 'HPT', 'HTW', 'HTT')
+                THEN 'NHK'
+            WHEN SchoolCode IN ('DAI', 'DHA') THEN 'CAM'
+            ELSE SchoolCode
+        END AS SchoolCode,
+
+        CASE
+            WHEN LENGTH(Time) = 6
+                THEN REPLACE(Time, 'W', '0')
+            WHEN LENGTH(Time) >= 7
+                THEN REPLACE(Time, 'W', '')
+        END AS WeekYearID,
+
+        YearGrade,
+        SUM(Amount) AS ForecastAmount
+
+    FROM conformed.vw_factfactualsfull_v2
+
+    WHERE Category = 'Forecast'
+
+    GROUP BY ALL
+),
+
+calendar_data AS (
+
+    -- Step 2: Get fiscal month mapping for each calendar date
+    SELECT DISTINCT
+        FiscalYear,
+        FiscalMonth,
+        FiscalMonthName,
+        FY_Week,
+        CAST(WeekDate AS DATE) AS WeekDate
+
+    FROM conformed.vw_fy_calendar_mac
+),
+
+monthly_ranked AS (
+
+    -- Step 3: Map weekly Forecast data to fiscal months
+    -- Select the latest available week within each fiscal month
+
+    SELECT
+        cal.FiscalYear,
+        cal.FiscalMonth,
+        cal.FiscalMonthName,
+        cal.WeekDate,
+
+        src.SchoolCode,
+        src.YearGrade,
+        src.ForecastAmount,
+
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                cal.FiscalYear,
+                cal.FiscalMonth,
+                src.SchoolCode,
+                src.YearGrade
+
+            ORDER BY cal.WeekDate DESC
+        ) AS MonthRank
+
+    FROM forecast_source src
+
+    INNER JOIN calendar_data cal
+        ON src.WeekYearID = cal.FY_Week
+),
+
+monthly_forecast AS (
+
+    -- Step 4: Keep only the latest weekly snapshot per fiscal month
+
+    SELECT
+        FiscalYear,
+        FiscalMonth,
+        FiscalMonthName,
+        SchoolCode,
+
+        CASE
+            WHEN YearGrade IN (
+                'Year -4', 'Year -3', 'Year -2',
+                'Year -1', 'Year 0'
+            ) THEN 'Early Years'
+
+            WHEN YearGrade IN (
+                'Year 1', 'Year 2', 'Year 3',
+                'Year 4', 'Year 5', 'Year 6'
+            ) THEN 'Primary'
+
+            WHEN YearGrade IN (
+                'Year 7', 'Year 8', 'Year 9',
+                'Year 10', 'Year 11', 'Year 12',
+                'Year 13'
+            ) THEN 'Secondary'
+
+            ELSE 'Other'
+        END AS Division,
+
+        YearGrade,
+
+        ForecastAmount AS RunningTotal,
+
+        'ForecastFTE' AS PivotType
+
+    FROM monthly_ranked
+
+    WHERE MonthRank = 1
+)
+
+SELECT *
+FROM monthly_forecast;
