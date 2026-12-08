@@ -115,3 +115,149 @@ monthly_forecast AS (
 
 SELECT *
 FROM monthly_forecast;
+
+
+
+
+
+
+
+
+---------------------------
+
+
+WITH FY_Week AS (
+
+    -- Latest completed week
+    SELECT DISTINCT
+        FiscalYear AS FiscalYearMAC,
+        FiscalMonthName,
+        Week,
+        CAST(WeekStartDate AS DATE) AS WeekStartDate,
+        CAST(WeekEndDate AS DATE) AS WeekEndDate,
+        FY_Week
+
+    FROM conformed.vw_fy_calendar_mac
+
+    WHERE CAST(WeekEndDate AS DATE) < CURRENT_DATE()
+
+    QUALIFY ROW_NUMBER() OVER (
+        ORDER BY CAST(WeekEndDate AS DATE) DESC
+    ) = 1
+),
+
+Forecast_Source AS (
+
+    -- Aggregate forecast at weekly level
+    SELECT
+        CASE
+            WHEN SchoolCode IN ('CPU', 'CNY') THEN 'CPU'
+            WHEN SchoolCode IN ('DHA') THEN 'CAM'
+            ELSE SchoolCode
+        END AS SchoolCode,
+
+        CASE
+            WHEN LENGTH(Time) = 6
+                THEN REPLACE(Time, 'W', '0')
+            WHEN LENGTH(Time) >= 7
+                THEN REPLACE(Time, 'W', '')
+        END AS WeekYearID,
+
+        YearGrade,
+        SUM(Amount) AS ForecastFTE
+
+    FROM conformed.vw_factfactualsfull_v2
+
+    WHERE Category = 'Forecast'
+
+    GROUP BY ALL
+),
+
+Forecast_Daily AS (
+
+    -- Map weekly forecast snapshots to calendar dates
+    SELECT
+        cm.WeekDate AS Date,
+        cm.FiscalYear,
+        cm.FiscalMonth,
+        cm.FiscalMonthName,
+
+        b.WeekYearID,
+        b.SchoolCode,
+        b.YearGrade,
+        b.ForecastFTE,
+
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                YEAR(cm.WeekDate),
+                MONTH(cm.WeekDate),
+                b.SchoolCode,
+                b.YearGrade
+
+            ORDER BY cm.WeekDate DESC
+        ) AS DateRank
+
+    FROM Forecast_Source b
+
+    INNER JOIN conformed.vw_fy_calendar_mac cm
+        ON b.WeekYearID = cm.FY_Week
+
+    CROSS JOIN FY_Week fy
+
+    WHERE cm.WeekDate BETWEEN
+        DATE '2022-09-01'
+        AND fy.WeekEndDate
+),
+
+Monthly_Forecast AS (
+
+    -- Select the latest snapshot for each month
+    SELECT
+        CAST(
+            CONCAT(
+                YEAR(Date), '-',
+                LPAD(MONTH(Date), 2, '0'),
+                '-01'
+            ) AS DATE
+        ) AS Date,
+
+        Date AS MaxDate,
+        FiscalYear,
+        FiscalMonth,
+        FiscalMonthName,
+
+        SchoolCode,
+
+        CASE
+            WHEN YearGrade IN (
+                'Year -4', 'Year -3', 'Year -2',
+                'Year -1', 'Year 0'
+            ) THEN 'Early Years'
+
+            WHEN YearGrade IN (
+                'Year 1', 'Year 2', 'Year 3',
+                'Year 4', 'Year 5', 'Year 6'
+            ) THEN 'Primary'
+
+            WHEN YearGrade IN (
+                'Year 7', 'Year 8', 'Year 9',
+                'Year 10', 'Year 11', 'Year 12',
+                'Year 13'
+            ) THEN 'Secondary'
+
+            ELSE 'Other'
+        END AS Division,
+
+        YearGrade,
+        ForecastFTE AS RunningTotal,
+        'ForecastFTE' AS PivotType
+
+    FROM Forecast_Daily
+
+    WHERE DateRank = 1
+)
+
+SELECT *
+FROM Monthly_Forecast
+ORDER BY SchoolCode, Date DESC;
+
