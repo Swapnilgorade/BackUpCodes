@@ -450,4 +450,208 @@ Final_Result AS (
         AND d.YearGrade = fm.YearGrade
 )
 
+----------------------update vesion 4 
+
+
+WITH Forecast_Source AS (
+
+    SELECT
+        Cube,
+
+        CASE
+            WHEN SchoolCode IN ('CPU', 'CNY') THEN 'CPU'
+            WHEN SchoolCode = 'DHA' THEN 'CAM'
+            ELSE SchoolCode
+        END AS SchoolCode,
+
+        CAST(
+            REGEXP_REPLACE(UPPER(TRIM(Time)), 'W', '')
+            AS BIGINT
+        ) AS WeekYearID,
+
+        CASE
+            WHEN LOWER(TRIM(YearGrade)) = 'none' THEN 'None'
+            ELSE INITCAP(LOWER(TRIM(YearGrade)))
+        END AS YearGrade,
+
+        SUM(Amount) AS ForecastFTE
+
+    FROM conformed.vw_factfactualsfull_v2
+
+    WHERE Category = 'ForecastFTE'
+
+    GROUP BY ALL
+),
+
+Calendar_Week AS (
+
+    SELECT
+        CAST(FY_Week AS BIGINT) AS WeekYearID,
+        CAST(WeekDate AS DATE) AS WeekDate
+
+    FROM conformed.vw_fy_calendar_mac
+
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY FY_Week
+        ORDER BY CAST(WeekDate AS DATE) DESC
+    ) = 1
+),
+
+-- Get first and last available forecast weeks
+Forecast_Range AS (
+
+    SELECT
+        MIN(WeekYearID) AS FirstWeek,
+        MAX(WeekYearID) AS LastWeek
+
+    FROM Forecast_Source
+),
+
+-- Identify the actual calendar date range
+Date_Range AS (
+
+    SELECT
+        DATE_TRUNC('MONTH', MIN(c.WeekDate)) AS FirstMonth,
+        DATE_TRUNC('MONTH', MAX(c.WeekDate)) AS LastMonth
+
+    FROM Calendar_Week c
+
+    CROSS JOIN Forecast_Range r
+
+    WHERE c.WeekYearID BETWEEN r.FirstWeek AND r.LastWeek
+),
+
+-- Generate continuous calendar months
+Monthly_Calendar AS (
+
+    SELECT
+        EXPLODE(
+            SEQUENCE(
+                CAST(FirstMonth AS DATE),
+                CAST(LastMonth AS DATE),
+                INTERVAL 1 MONTH
+            )
+        ) AS StartMonth
+
+    FROM Date_Range
+),
+
+-- Assign fiscal year and fiscal month
+Calendar_Month AS (
+
+    SELECT
+        CAST(StartMonth AS DATE) AS StartMonth,
+
+        LAST_DAY(StartMonth) AS EndMonth,
+
+        CASE
+            WHEN MONTH(StartMonth) >= 9
+                THEN YEAR(StartMonth) + 1
+            ELSE YEAR(StartMonth)
+        END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(StartMonth) >= 9
+                THEN MONTH(StartMonth) - 8
+            ELSE MONTH(StartMonth) + 4
+        END AS FiscalMonth,
+
+        DATE_FORMAT(StartMonth, 'MMMM') AS FiscalMonthName
+
+    FROM Monthly_Calendar
+),
+
+-- Map each weekly forecast record to its fiscal month
+Forecast_Monthly AS (
+
+    SELECT
+        CASE
+            WHEN MONTH(c.WeekDate) >= 9
+                THEN YEAR(c.WeekDate) + 1
+            ELSE YEAR(c.WeekDate)
+        END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(c.WeekDate) >= 9
+                THEN MONTH(c.WeekDate) - 8
+            ELSE MONTH(c.WeekDate) + 4
+        END AS FiscalMonth,
+
+        f.Cube,
+        f.SchoolCode,
+        f.YearGrade,
+
+        SUM(f.ForecastFTE) AS Forecasted_FTE
+
+    FROM Forecast_Source f
+
+    INNER JOIN Calendar_Week c
+        ON f.WeekYearID = c.WeekYearID
+
+    GROUP BY
+        CASE
+            WHEN MONTH(c.WeekDate) >= 9
+                THEN YEAR(c.WeekDate) + 1
+            ELSE YEAR(c.WeekDate)
+        END,
+
+        CASE
+            WHEN MONTH(c.WeekDate) >= 9
+                THEN MONTH(c.WeekDate) - 8
+            ELSE MONTH(c.WeekDate) + 4
+        END,
+
+        f.Cube,
+        f.SchoolCode,
+        f.YearGrade
+),
+
+-- Generate all school and grade combinations
+School_Grade AS (
+
+    SELECT DISTINCT
+        Cube,
+        SchoolCode,
+        YearGrade
+
+    FROM Forecast_Source
+),
+
+-- Final monthly output
+Final_Result AS (
+
+    SELECT
+        m.StartMonth,
+        m.EndMonth,
+        m.FiscalYear,
+        m.FiscalMonth,
+
+        d.Cube,
+        d.SchoolCode,
+        d.YearGrade,
+
+        COALESCE(fm.Forecasted_FTE, 0) AS Forecasted_FTE,
+
+        'ForecastFTE' AS PivotType
+
+    FROM Calendar_Month m
+
+    CROSS JOIN School_Grade d
+
+    LEFT JOIN Forecast_Monthly fm
+        ON  m.FiscalYear = fm.FiscalYear
+        AND m.FiscalMonth = fm.FiscalMonth
+        AND d.Cube = fm.Cube
+        AND d.SchoolCode = fm.SchoolCode
+        AND d.YearGrade = fm.YearGrade
+)
+
+SELECT *
+FROM Final_Result
+
+ORDER BY
+    SchoolCode,
+    FiscalYear,
+    FiscalMonth,
+    YearGrade;
 
