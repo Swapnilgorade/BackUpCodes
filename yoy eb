@@ -1,0 +1,82 @@
+
+WITH base AS (
+
+    SELECT
+        school_code,
+        year,
+        month,
+        SUM(values) AS monthly_ebitda,
+
+        -- Financial year starts in September
+        CASE
+            WHEN month >= 9 THEN year + 1
+            ELSE year
+        END AS financial_year
+
+    FROM your_table
+
+    GROUP BY
+        school_code,
+        year,
+        month
+
+),
+
+fytd AS (
+
+    SELECT
+        school_code,
+        year,
+        month,
+        financial_year,
+        monthly_ebitda,
+
+        -- Cumulative EBITDA from September
+        SUM(monthly_ebitda) OVER (
+            PARTITION BY
+                school_code,
+                financial_year
+            ORDER BY
+                year,
+                month
+            ROWS BETWEEN UNBOUNDED PRECEDING
+            AND CURRENT ROW
+        ) AS current_fytd_ebitda
+
+    FROM base
+
+)
+
+SELECT
+    curr.school_code,
+    curr.year,
+    curr.month,
+
+    CONCAT('FY', RIGHT(CAST(curr.financial_year AS STRING), 2))
+        AS financial_year,
+
+    curr.current_fytd_ebitda,
+
+    prev.current_fytd_ebitda AS previous_fytd_ebitda,
+
+    -- EBITDA YoY %
+    ROUND(
+        (
+            curr.current_fytd_ebitda
+            - prev.current_fytd_ebitda
+        ) * 100.0
+        / NULLIF(prev.current_fytd_ebitda, 0),
+        2
+    ) AS ebitda_yoy_percentage
+
+FROM fytd curr
+
+LEFT JOIN fytd prev
+    ON curr.school_code = prev.school_code
+    AND curr.year = prev.year + 1
+    AND curr.month = prev.month
+
+ORDER BY
+    curr.year,
+    curr.month,
+    curr.school_code;
