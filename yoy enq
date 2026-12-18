@@ -1,0 +1,87 @@
+
+WITH Parameters AS (
+    SELECT 2026 AS SelectedYear
+),
+
+-- Find the maximum available year for each school
+SchoolMaxYear AS (
+    SELECT
+        SchoolCode,
+        MAX(EnrolmentYear) AS MaxEnrolmentYear
+    FROM EnrolmentYears
+    GROUP BY SchoolCode
+),
+
+-- Determine the logic type for each school
+SchoolLogic AS (
+    SELECT
+        SchoolCode,
+        MaxEnrolmentYear,
+        CASE
+            WHEN (SELECT SelectedYear FROM Parameters) = MaxEnrolmentYear
+                THEN 'NY_Comparison'
+            ELSE 'Standard'
+        END AS LogicType
+    FROM SchoolMaxYear
+),
+
+-- Calculate current year and previous year enquiries
+EnquiriesComparison AS (
+    SELECT
+        F.SchoolCode,
+        L.LogicType,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = 2026
+                THEN F.Enquiries
+                ELSE 0
+            END
+        ) AS CurrentYearEnquiries,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = 2025
+                THEN F.Enquiries
+                ELSE 0
+            END
+        ) AS PreviousYearEnquiries
+
+    FROM SalesforceEnrolment F
+
+    INNER JOIN SchoolLogic L
+        ON F.SchoolCode = L.SchoolCode
+
+    WHERE
+        F.EnrolmentYear IN (2025, 2026)
+        AND F.LogicType = L.LogicType
+
+    GROUP BY
+        F.SchoolCode,
+        L.LogicType
+)
+
+SELECT
+    SchoolCode,
+    LogicType,
+    CurrentYearEnquiries,
+    PreviousYearEnquiries,
+
+    CASE
+        WHEN PreviousYearEnquiries IS NULL
+             OR PreviousYearEnquiries = 0
+        THEN NULL
+
+        ELSE
+            ROUND(
+                (
+                    CurrentYearEnquiries * 1.0
+                    / PreviousYearEnquiries - 1
+                ) * 100,
+                2
+            )
+    END AS Enquiries_YoY_Percentage
+
+FROM EnquiriesComparison
+
+ORDER BY SchoolCode;
