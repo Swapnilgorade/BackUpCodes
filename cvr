@@ -1,0 +1,159 @@
+
+WITH Parameters AS (
+    SELECT
+        2026 AS SelectedYear,
+        CAST(NULL AS STRING) AS SelectedPeriod
+),
+
+-- 1. Get maximum enrolment year for each school
+SchoolMaxYear AS (
+    SELECT
+        SchoolCode,
+        MAX(EnrolmentYear) AS SchoolMaxYear
+    FROM EnrolmentYears
+    GROUP BY SchoolCode
+),
+
+-- 2. Determine LogicType for each school
+SchoolLogic AS (
+    SELECT
+        M.SchoolCode,
+        P.SelectedYear,
+        M.SchoolMaxYear,
+
+        CASE
+            WHEN P.SelectedYear = M.SchoolMaxYear
+                THEN 'NY_Comparison'
+            ELSE 'Standard'
+        END AS LogicType
+
+    FROM SchoolMaxYear M
+    CROSS JOIN Parameters P
+),
+
+-- 3. Resolve selected period
+ResolvedPeriod AS (
+    SELECT
+        COALESCE(
+            P.SelectedPeriod,
+            (SELECT MAX(CAST(EnrolmentPeriod AS STRING))
+             FROM SalesforceEnrolment)
+        ) AS SelectedPeriod
+    FROM Parameters P
+),
+
+-- 4. Aggregate current and previous year values
+EnquiriesEnrolled AS (
+    SELECT
+        F.SchoolCode,
+        F.Division,
+        F.YearGrade,
+        L.LogicType,
+
+        P.SelectedYear,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = P.SelectedYear
+                THEN F.Enrolled
+            END
+        ) AS CurrentYearEnrolled,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = P.SelectedYear
+                THEN F.Enquiries
+            END
+        ) AS CurrentYearEnquiries,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = P.SelectedYear - 1
+                THEN F.Enrolled
+            END
+        ) AS PreviousYearEnrolled,
+
+        SUM(
+            CASE
+                WHEN F.EnrolmentYear = P.SelectedYear - 1
+                THEN F.Enquiries
+            END
+        ) AS PreviousYearEnquiries
+
+    FROM SalesforceEnrolment F
+
+    INNER JOIN SchoolLogic L
+        ON F.SchoolCode = L.SchoolCode
+
+    CROSS JOIN Parameters P
+    CROSS JOIN ResolvedPeriod RP
+
+    WHERE
+        F.EnrolmentYear IN (
+            P.SelectedYear,
+            P.SelectedYear - 1
+        )
+        AND F.LogicType = L.LogicType
+        AND CAST(F.EnrolmentPeriod AS STRING) = RP.SelectedPeriod
+
+    GROUP BY
+        F.SchoolCode,
+        F.Division,
+        F.YearGrade,
+        L.LogicType,
+        P.SelectedYear
+),
+
+-- 5. Calculate current and previous year CVR
+CVRCalculation AS (
+    SELECT
+        *,
+
+        CASE
+            WHEN CurrentYearEnquiries IS NULL
+                 OR CurrentYearEnquiries = 0
+            THEN NULL
+            ELSE CurrentYearEnrolled * 1.0
+                 / CurrentYearEnquiries
+        END AS CurrentYearCVR,
+
+        CASE
+            WHEN PreviousYearEnquiries IS NULL
+                 OR PreviousYearEnquiries = 0
+            THEN NULL
+            ELSE PreviousYearEnrolled * 1.0
+                 / PreviousYearEnquiries
+        END AS PreviousYearCVR
+
+    FROM EnquiriesEnrolled
+)
+
+-- 6. Final output
+SELECT
+    SchoolCode,
+    Division,
+    YearGrade,
+    SelectedYear,
+    LogicType,
+
+    CurrentYearEnrolled,
+    CurrentYearEnquiries,
+
+    ROUND(CurrentYearCVR * 100, 2) AS CurrentYearCVR,
+
+    PreviousYearEnrolled,
+    PreviousYearEnquiries,
+
+    ROUND(PreviousYearCVR * 100, 2) AS PreviousYearCVR,
+
+    ROUND(
+        (CurrentYearCVR - PreviousYearCVR) * 100,
+        2
+    ) AS EE_CVR_YoY
+
+FROM CVRCalculation
+
+ORDER BY
+    SchoolCode,
+    Division,
+    YearGrade;
