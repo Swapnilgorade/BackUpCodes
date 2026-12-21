@@ -1,4 +1,116 @@
 
+-- STANDARD LOGIC: MONTHLY ENQUIRIES
+
+, Enquiries_Standard_Monthly AS (
+
+    SELECT
+        o.SchoolCode,
+
+        o.enrolmentYearShort AS enrolmentYear,
+
+        o.EnrolmentPeriod,
+
+        CAST(
+            DATE_TRUNC('MONTH', o.LeadSubmissionDate)
+            AS DATE
+        ) AS EnquiryMonth,
+
+        CASE
+            WHEN o.StandardisedDivision = 'Unassigned'
+                THEN 'Other'
+            ELSE o.StandardisedDivision
+        END AS Division,
+
+        CASE
+            WHEN o.StandardisedGrade = 'Unassigned'
+                THEN 'Other'
+            ELSE o.StandardisedGrade
+        END AS YearGrade,
+
+        m.NationalityStandard AS Nationality,
+        m.LocalExpat,
+
+        o.OwnerInitials,
+        o.OwnerName,
+        o.OwnerIsActive,
+
+        COUNT(DISTINCT o.opportunityId) AS RunningTotal,
+
+        'Enquiries' AS Type,
+        'Standard' AS LogicType
+
+    FROM conformed.dimopportunityenrolment_v3_materialised_view o
+
+    CROSS JOIN EquivalentWeeks ew
+
+    LEFT JOIN conformed.vw_nationality_mapping m
+        ON UPPER(TRIM(m.NatCode)) =
+           CONCAT(
+               UPPER(TRIM(o.SchoolCode)),
+               UPPER(TRIM(o.childNationality))
+           )
+
+    LEFT JOIN NonStandardNYCrossed nsc
+        ON nsc.schoolcode = o.SchoolCode
+
+    WHERE o.LeadSubmissionDate IS NOT NULL
+
+      AND o.LeadSubmissionDate >= DATE '2017-08-28'
+
+      AND o.enrolmentYearShort <=
+          CASE
+              WHEN ew.IsLastWeek = 1 THEN
+                  CASE
+                      WHEN nsc.ny_crossed = 1
+                          THEN ew.CurrentFiscalYear + 1
+                               + COALESCE(nsc.year_offset, 0)
+
+                      WHEN nsc.ny_crossed = 0
+                          THEN ew.CurrentFiscalYear
+                               + COALESCE(nsc.year_offset, 0)
+
+                      ELSE ew.CurrentFiscalYear + 1
+                  END
+
+              ELSE ew.CurrentFiscalYear - 1
+          END
+
+      AND o.LeadSubmissionDate <=
+          CASE
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 5
+                  THEN ew.PreviousYear5EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 4
+                  THEN ew.PreviousYear4EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 3
+                  THEN ew.PreviousYear3EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 2
+                  THEN ew.PreviousYear2EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 1
+                  THEN ew.PreviousYear1EndDate
+
+              WHEN o.enrolmentYearShort >=
+                   ew.CurrentFiscalYear
+                  THEN ew.CurrentYearEndDate
+          END
+
+    GROUP BY ALL
+)
+
+SELECT *
+FROM Enquiries_Standard_Monthly;
+
+
+
+
 -- ============================================================
 -- STANDARD ENQUIRIES - MONTHLY
 -- ============================================================
