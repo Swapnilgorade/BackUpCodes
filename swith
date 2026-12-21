@@ -1,0 +1,239 @@
+WITH source_data AS
+(
+    SELECT
+        SchoolCode,
+        View,
+        AccountClassified,
+        Flow,
+        CAST(Amount AS DOUBLE) AS Amount,
+        Time,
+
+        CAST(SUBSTRING(Time, 1, 4) AS INT) AS CalendarYear,
+        CAST(SUBSTRING(Time, 6, 2) AS INT) AS WeekNumber
+
+    FROM your_existing_view
+
+    WHERE REGEXP_LIKE(Time, '^[0-9]{4}W[0-9]{2}$')
+),
+
+-- Convert ISO week into Monday week-start date
+week_mapping AS
+(
+    SELECT
+        *,
+        DATE_ADD(
+            CAST(
+                DATE_TRUNC(
+                    'WEEK',
+                    MAKE_DATE(CalendarYear, 1, 4)
+                ) AS DATE
+            ),
+            (WeekNumber - 1) * 7
+        ) AS WeekStartDate
+
+    FROM source_data
+),
+
+-- Assign fiscal year and fiscal month
+fiscal_mapping AS
+(
+    SELECT
+        *,
+
+        ADD_MONTHS(
+            DATE_TRUNC('MONTH', WeekStartDate),
+            0
+        ) AS MonthStartDate,
+
+        YEAR(WeekStartDate)
+            + CASE
+                WHEN MONTH(WeekStartDate) >= 9 THEN 1
+                ELSE 0
+              END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(WeekStartDate) >= 9
+                THEN MONTH(WeekStartDate) - 8
+            ELSE MONTH(WeekStartDate) + 4
+        END AS FiscalMonth
+
+    FROM week_mapping
+),
+
+-- Calculate monthly switcher components
+monthly_summary AS
+(
+    SELECT
+        SchoolCode,
+        View,
+        FiscalYear,
+        FiscalMonth,
+        MonthStartDate,
+
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(AccountClassified)) = 'switchers in'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Switchers_In,
+
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(AccountClassified)) = 'leavers'
+                 AND LOWER(TRIM(Flow)) = 'above'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Leavers_Above,
+
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(Flow)) = 'relocation'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Relocation,
+
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(Flow)) = 'earlyentry'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Early_Entry
+
+    FROM fiscal_mapping
+
+    GROUP BY
+        SchoolCode,
+        View,
+        FiscalYear,
+        FiscalMonth,
+        MonthStartDate
+),
+
+-- Calculate monthly Net Switchers
+net_switchers AS
+(
+    SELECT
+        *,
+
+        Leavers_Above
+            - Relocation
+            - Early_Entry AS Switchers_Out,
+
+        Switchers_In
+            - (
+                Leavers_Above
+                - Relocation
+                - Early_Entry
+              ) AS Net_Switchers
+
+    FROM monthly_summary
+),
+
+-- Identify month range for each school and view
+month_bounds AS
+(
+    SELECT
+        SchoolCode,
+        View,
+        MIN(MonthStartDate) AS MinMonth,
+        MAX(MonthStartDate) AS MaxMonth
+
+    FROM net_switchers
+
+    GROUP BY
+        SchoolCode,
+        View
+),
+
+-- Generate continuous monthly calendar
+month_calendar AS
+(
+    SELECT
+        SchoolCode,
+        View,
+        EXPLODE(
+            SEQUENCE(
+                MinMonth,
+                MaxMonth,
+                INTERVAL 1 MONTH
+            )
+        ) AS MonthStartDate
+
+    FROM month_bounds
+),
+
+-- Fill missing months with zero
+monthly_complete AS
+(
+    SELECT
+        c.SchoolCode,
+        c.View,
+        c.MonthStartDate,
+
+        YEAR(c.MonthStartDate)
+            + CASE
+                WHEN MONTH(c.MonthStartDate) >= 9 THEN 1
+                ELSE 0
+              END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(c.MonthStartDate) >= 9
+                THEN MONTH(c.MonthStartDate) - 8
+            ELSE MONTH(c.MonthStartDate) + 4
+        END AS FiscalMonth,
+
+        COALESCE(n.Switchers_In, 0) AS Switchers_In,
+        COALESCE(n.Switchers_Out, 0) AS Switchers_Out,
+        COALESCE(n.Net_Switchers, 0) AS Net_Switchers
+
+    FROM month_calendar c
+
+    LEFT JOIN net_switchers n
+        ON c.SchoolCode = n.SchoolCode
+       AND c.View = n.View
+       AND c.MonthStartDate = n.MonthStartDate
+),
+
+-- Compare current month with previous month
+variance_calculation AS
+(
+    SELECT
+        *,
+
+        LAG(Net_Switchers) OVER
+        (
+            PARTITION BY SchoolCode, View
+            ORDER BY MonthStartDate
+        ) AS Previous_Month_Net_Switchers
+
+    FROM monthly_complete
+)
+
+SELECT
+    SchoolCode,
+    View,
+    FiscalYear,
+    FiscalMonth,
+    MonthStartDate,
+
+    Switchers_In,
+    Switchers_Out,
+
+    Net_Switchers,
+
+    Previous_Month_Net_Switchers,
+
+    Net_Switchers
+        - Previous_Month_Net_Switchers
+        AS Switcher_Variance
+
+FROM variance_calculation
+
+ORDER BY
+    SchoolCode,
+    MonthStartDate,
+    View;
