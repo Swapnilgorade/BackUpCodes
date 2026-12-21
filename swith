@@ -1,3 +1,91 @@
+WITH TeacherMonthly AS (
+
+    SELECT
+        SchoolCode,
+        DATE_TRUNC('MONTH', ReportDate) AS ReportDate,
+
+        SUM(Leavers) AS Monthly_Leavers,
+        SUM(Headcount) AS Monthly_Headcount
+
+    FROM BaseMetricsAggregated
+
+    WHERE LOWER(TRIM(Department)) = 'teachers'
+
+    GROUP BY
+        SchoolCode,
+        DATE_TRUNC('MONTH', ReportDate)
+),
+
+TeacherAcademicYear AS (
+
+    SELECT
+        SchoolCode,
+        ReportDate,
+
+        -- Academic year starts in September
+        CASE
+            WHEN MONTH(ReportDate) >= 9
+                THEN YEAR(ReportDate) + 1
+            ELSE YEAR(ReportDate)
+        END AS AcademicYear,
+
+        Monthly_Leavers,
+        Monthly_Headcount
+
+    FROM TeacherMonthly
+),
+
+TeacherAYTDMetrics AS (
+
+    SELECT
+        SchoolCode,
+        ReportDate,
+        AcademicYear,
+
+        SUM(Monthly_Leavers) OVER (
+            PARTITION BY SchoolCode, AcademicYear
+            ORDER BY ReportDate
+            ROWS BETWEEN UNBOUNDED PRECEDING
+            AND CURRENT ROW
+        ) AS AYTD_Leavers,
+
+        SUM(Monthly_Headcount) OVER (
+            PARTITION BY SchoolCode, AcademicYear
+            ORDER BY ReportDate
+            ROWS BETWEEN UNBOUNDED PRECEDING
+            AND CURRENT ROW
+        ) AS AYTD_Headcount
+
+    FROM TeacherAcademicYear
+)
+
+SELECT
+    SchoolCode,
+    ReportDate,
+    AcademicYear,
+    AYTD_Leavers,
+    AYTD_Headcount,
+
+    CASE
+        WHEN AYTD_Headcount = 0 THEN NULL
+        ELSE
+            ROUND(
+                AYTD_Leavers * 100.0 / AYTD_Headcount,
+                2
+            )
+    END AS Teacher_Attrition_Rate
+
+FROM TeacherAYTDMetrics
+
+WHERE SchoolCode IS NOT NULL
+
+ORDER BY SchoolCode, ReportDate;
+
+
+
+
+
+
 WITH source_data AS
 (
     SELECT
