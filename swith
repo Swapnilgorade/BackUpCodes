@@ -237,3 +237,303 @@ ORDER BY
     SchoolCode,
     MonthStartDate,
     View;
+
+
+
+
+
+WITH source_data AS
+(
+    SELECT
+        SchoolCode,
+        `View`,
+        AccountClassified,
+        Flow,
+        CAST(Amount AS DOUBLE) AS Amount,
+        Time,
+
+        CAST(SUBSTRING(Time, 1, 4) AS INT) AS CalendarYear,
+        CAST(SUBSTRING(Time, 6, 2) AS INT) AS WeekNumber
+
+    FROM your_existing_view
+
+    WHERE REGEXP_LIKE(Time, '^[0-9]{4}W[0-9]{2}$')
+),
+
+-- Step 1: Convert ISO week into week start date
+week_mapping AS
+(
+    SELECT
+        *,
+
+        DATE_ADD(
+            DATE_SUB(
+                NEXT_DAY(
+                    MAKE_DATE(CalendarYear, 1, 4),
+                    'MON'
+                ),
+                7
+            ),
+            (WeekNumber - 1) * 7
+        ) AS WeekStartDate
+
+    FROM source_data
+),
+
+-- Step 2: Assign calendar month and fiscal year
+fiscal_mapping AS
+(
+    SELECT
+        *,
+
+        CAST(
+            DATE_TRUNC('MONTH', WeekStartDate)
+            AS DATE
+        ) AS MonthStartDate,
+
+        CASE
+            WHEN MONTH(WeekStartDate) >= 9
+                THEN YEAR(WeekStartDate) + 1
+            ELSE YEAR(WeekStartDate)
+        END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(WeekStartDate) >= 9
+                THEN MONTH(WeekStartDate) - 8
+            ELSE MONTH(WeekStartDate) + 4
+        END AS FiscalMonth
+
+    FROM week_mapping
+),
+
+-- Step 3: Calculate monthly switcher components
+monthly_summary AS
+(
+    SELECT
+        SchoolCode,
+        `View`,
+        FiscalYear,
+        FiscalMonth,
+        MonthStartDate,
+
+        -- Switchers In
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(AccountClassified))
+                     = 'switchers in'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Switchers_In,
+
+        -- Leavers Above
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(AccountClassified)) = 'leavers'
+                 AND LOWER(TRIM(Flow)) = 'above'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Leavers_Above,
+
+        -- Relocation
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(Flow)) = 'relocation'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Relocation,
+
+        -- Early Entry
+        SUM(
+            CASE
+                WHEN LOWER(TRIM(Flow)) = 'earlyentry'
+                THEN Amount
+                ELSE 0
+            END
+        ) AS Early_Entry
+
+    FROM fiscal_mapping
+
+    GROUP BY
+        SchoolCode,
+        `View`,
+        FiscalYear,
+        FiscalMonth,
+        MonthStartDate
+),
+
+-- Step 4: Calculate Switchers Out and Net Switchers
+net_switchers AS
+(
+    SELECT
+        SchoolCode,
+        `View`,
+        FiscalYear,
+        FiscalMonth,
+        MonthStartDate,
+
+        Switchers_In,
+        Leavers_Above,
+        Relocation,
+        Early_Entry,
+
+        (
+            Leavers_Above
+            - Relocation
+            - Early_Entry
+        ) AS Switchers_Out,
+
+        (
+            Switchers_In
+            - (
+                Leavers_Above
+                - Relocation
+                - Early_Entry
+            )
+        ) AS Net_Switchers
+
+    FROM monthly_summary
+),
+
+-- Step 5: Find available month range per school and view
+month_bounds AS
+(
+    SELECT
+        SchoolCode,
+        `View`,
+        MIN(MonthStartDate) AS MinMonth,
+        MAX(MonthStartDate) AS MaxMonth
+
+    FROM net_switchers
+
+    GROUP BY
+        SchoolCode,
+        `View`
+),
+
+-- Step 6: Generate continuous monthly calendar
+month_calendar AS
+(
+    SELECT
+        SchoolCode,
+        `View`,
+
+        EXPLODE(
+            SEQUENCE(
+                MinMonth,
+                MaxMonth,
+                INTERVAL 1 MONTH
+            )
+        ) AS MonthStartDate
+
+    FROM month_bounds
+),
+
+-- Step 7: Fill missing months with zero
+monthly_complete AS
+(
+    SELECT
+        c.SchoolCode,
+        c.`View`,
+        c.MonthStartDate,
+
+        CASE
+            WHEN MONTH(c.MonthStartDate) >= 9
+                THEN YEAR(c.MonthStartDate) + 1
+            ELSE YEAR(c.MonthStartDate)
+        END AS FiscalYear,
+
+        CASE
+            WHEN MONTH(c.MonthStartDate) >= 9
+                THEN MONTH(c.MonthStartDate) - 8
+            ELSE MONTH(c.MonthStartDate) + 4
+        END AS FiscalMonth,
+
+        COALESCE(n.Switchers_In, 0) AS Switchers_In,
+        COALESCE(n.Switchers_Out, 0) AS Switchers_Out,
+        COALESCE(n.Net_Switchers, 0) AS Net_Switchers
+
+    FROM month_calendar c
+
+    LEFT JOIN net_switchers n
+        ON c.SchoolCode = n.SchoolCode
+       AND c.`View` = n.`View`
+       AND c.MonthStartDate = n.MonthStartDate
+),
+
+-- Step 8: Match current month with same month previous year
+ty_ly_comparison AS
+(
+    SELECT
+        TY.SchoolCode,
+        TY.`View`,
+        TY.FiscalYear,
+        TY.FiscalMonth,
+        TY.MonthStartDate,
+
+        TY.Switchers_In,
+        TY.Switchers_Out,
+        TY.Net_Switchers AS TY_Net_Switchers,
+
+        LY.Net_Switchers AS LY_Net_Switchers
+
+    FROM monthly_complete TY
+
+    LEFT JOIN monthly_complete LY
+        ON TY.SchoolCode = LY.SchoolCode
+       AND TY.`View` = LY.`View`
+       AND LY.MonthStartDate =
+           ADD_MONTHS(TY.MonthStartDate, -12)
+),
+
+-- Step 9: Calculate YoY Switcher Variance
+final_calculation AS
+(
+    SELECT
+        *,
+
+        CASE
+            WHEN LY_Net_Switchers IS NULL
+              OR LY_Net_Switchers = 0
+            THEN NULL
+
+            ELSE
+                (
+                    TY_Net_Switchers
+                    / LY_Net_Switchers
+                ) - 1
+
+        END AS Switcher_Variance
+
+    FROM ty_ly_comparison
+)
+
+-- Final Output
+SELECT
+    SchoolCode,
+    `View`,
+    FiscalYear,
+    FiscalMonth,
+    MonthStartDate,
+
+    Switchers_In,
+    Switchers_Out,
+
+    TY_Net_Switchers,
+    LY_Net_Switchers,
+
+    Switcher_Variance,
+
+    ROUND(
+        Switcher_Variance * 100,
+        2
+    ) AS Switcher_Variance_Percentage
+
+FROM final_calculation
+
+ORDER BY
+    SchoolCode,
+    MonthStartDate,
+    `View`;
