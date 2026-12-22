@@ -1,4 +1,183 @@
 
+CREATE OR REPLACE TEMP VIEW ebitda_yoy AS
+
+WITH latest_submission AS (
+    SELECT
+        slot,
+        submission
+    FROM conformed.scan_sharepoint_ebitda
+    GROUP BY slot, submission
+    ORDER BY slot DESC, submission DESC
+    LIMIT 1
+),
+
+base AS (
+    SELECT
+        a.school_code,
+        a.year,
+        a.month_num,
+        a.month,
+        a.category,
+        SUM(CAST(a.values AS DOUBLE)) AS monthly_ebitda,
+
+        CASE
+            WHEN a.month_num >= 9 THEN a.year + 1
+            ELSE a.year
+        END AS financial_year
+
+    FROM conformed.scan_sharepoint_ebitda a
+
+    INNER JOIN latest_submission b
+        ON a.slot = b.slot
+       AND a.submission = b.submission
+
+    WHERE a.category IN ('Actual', 'Budget')
+
+    GROUP BY
+        a.school_code,
+        a.year,
+        a.month_num,
+        a.month,
+        a.category
+),
+
+-- Automatically identify current financial year
+fy_parameters AS (
+    SELECT
+        CASE
+            WHEN MONTH(CURRENT_DATE()) >= 9
+                THEN YEAR(CURRENT_DATE()) + 1
+            ELSE YEAR(CURRENT_DATE())
+        END AS current_fy
+),
+
+-- Get current FY actual and budget records
+current_fy_candidates AS (
+    SELECT
+        a.school_code,
+        a.financial_year,
+        a.month_num,
+        a.monthly_ebitda,
+        a.category,
+
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                a.school_code,
+                a.financial_year,
+                a.month_num
+            ORDER BY
+                CASE
+                    WHEN a.category = 'Actual' THEN 1
+                    WHEN a.category = 'Budget' THEN 2
+                    ELSE 3
+                END
+        ) AS rn
+
+    FROM base a
+
+    CROSS JOIN fy_parameters p
+
+    WHERE a.financial_year = p.current_fy
+      AND a.monthly_ebitda IS NOT NULL
+),
+
+-- Actual takes priority; Budget is used when Actual is unavailable
+current_fy_monthly AS (
+    SELECT
+        school_code,
+        financial_year,
+        month_num,
+        monthly_ebitda,
+        category AS selected_category
+    FROM current_fy_candidates
+    WHERE rn = 1
+),
+
+-- Calculate complete current FY Actual + Budget EBITDA
+current_fy_total AS (
+    SELECT
+        school_code,
+        financial_year,
+        SUM(monthly_ebitda) AS current_fy_ebitda,
+        SUM(
+            CASE
+                WHEN selected_category = 'Actual'
+                    THEN monthly_ebitda
+                ELSE 0
+            END
+        ) AS actual_ebitda,
+        SUM(
+            CASE
+                WHEN selected_category = 'Budget'
+                    THEN monthly_ebitda
+                ELSE 0
+            END
+        ) AS budget_ebitda
+
+    FROM current_fy_monthly
+
+    GROUP BY
+        school_code,
+        financial_year
+),
+
+-- Previous FY: Actual only
+previous_fy_total AS (
+    SELECT
+        a.school_code,
+        a.financial_year,
+        SUM(a.monthly_ebitda) AS previous_fy_actual_ebitda
+
+    FROM base a
+
+    CROSS JOIN fy_parameters p
+
+    WHERE a.financial_year = p.current_fy - 1
+      AND a.category = 'Actual'
+
+    GROUP BY
+        a.school_code,
+        a.financial_year
+)
+
+-- Final EBITDA YoY calculation
+SELECT
+    COALESCE(c.school_code, p.school_code) AS school_code,
+
+    CONCAT(
+        'FY',
+        RIGHT(CAST(fp.current_fy AS STRING), 2)
+    ) AS financial_year,
+
+    COALESCE(c.actual_ebitda, 0) AS current_fy_actual,
+
+    COALESCE(c.budget_ebitda, 0) AS current_fy_budget,
+
+    COALESCE(c.current_fy_ebitda, 0) AS current_fy_total_ebitda,
+
+    p.previous_fy_actual_ebitda,
+
+    ROUND(
+        TRY_DIVIDE(
+            c.current_fy_ebitda - p.previous_fy_actual_ebitda,
+            p.previous_fy_actual_ebitda
+        ) * 100,
+        2
+    ) AS ebitda_yoy_percent
+
+FROM current_fy_total c
+
+FULL OUTER JOIN previous_fy_total p
+    ON c.school_code = p.school_code
+
+CROSS JOIN fy_parameters fp;
+
+
+
+
+
+
+--------------
 WITH base AS (
 
     SELECT
