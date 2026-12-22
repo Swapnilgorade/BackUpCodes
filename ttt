@@ -1,0 +1,432 @@
+WITH FY_Week AS
+(
+    SELECT
+        fiscal_year,
+        fiscal_month,
+        week,
+        weekStartDate,
+        weekEndDate,
+        fy_week
+    FROM conformed.vw_fy_calender_mac
+    WHERE CAST(weekEndDate AS DATE) < CURRENT_DATE()
+    QUALIFY ROW_NUMBER() OVER
+    (
+        ORDER BY CAST(weekEndDate AS DATE) DESC
+    ) = 1
+),
+
+/* Get the latest completed fiscal week */
+CurrentWeekInfo AS
+(
+    SELECT
+        fw.fiscal_year AS CurrentFiscalYear,
+        fw.week AS CurrentWeek,
+        CAST(fw.weekEndDate AS DATE) AS LastWeekEndDate,
+
+        CASE
+            WHEN fw.week = max_week.MaxWeek
+                THEN 1
+            ELSE 0
+        END AS IsLastWeek
+
+    FROM FY_Week fw
+
+    INNER JOIN
+    (
+        SELECT
+            fiscal_year,
+            MAX(week) AS MaxWeek
+        FROM conformed.vw_fy_calender_mac
+        GROUP BY fiscal_year
+    ) max_week
+        ON fw.fiscal_year = max_week.fiscal_year
+),
+
+/* Match equivalent weeks from previous fiscal years */
+EquivalentWeeks AS
+(
+    SELECT
+        c.CurrentFiscalYear,
+        c.CurrentWeek,
+        c.LastWeekEndDate AS CurrentYearEndDate,
+        c.IsLastWeek,
+
+        MAX(
+            CASE
+                WHEN cal.fiscal_year = c.CurrentFiscalYear - 1
+                THEN cal.weekEndDate
+            END
+        ) AS PreviousYear1EndDate,
+
+        MAX(
+            CASE
+                WHEN cal.fiscal_year = c.CurrentFiscalYear - 2
+                THEN cal.weekEndDate
+            END
+        ) AS PreviousYear2EndDate,
+
+        MAX(
+            CASE
+                WHEN cal.fiscal_year = c.CurrentFiscalYear - 3
+                THEN cal.weekEndDate
+            END
+        ) AS PreviousYear3EndDate,
+
+        MAX(
+            CASE
+                WHEN cal.fiscal_year = c.CurrentFiscalYear - 4
+                THEN cal.weekEndDate
+            END
+        ) AS PreviousYear4EndDate,
+
+        MAX(
+            CASE
+                WHEN cal.fiscal_year = c.CurrentFiscalYear - 5
+                THEN cal.weekEndDate
+            END
+        ) AS PreviousYear5EndDate
+
+    FROM CurrentWeekInfo c
+
+    CROSS JOIN conformed.vw_fy_calender_mac cal
+
+    WHERE cal.fiscal_year BETWEEN
+              c.CurrentFiscalYear - 5
+              AND c.CurrentFiscalYear - 1
+
+      AND
+      (
+          c.CurrentWeek = 1
+          OR cal.week = c.CurrentWeek
+      )
+
+    GROUP BY
+        c.CurrentFiscalYear,
+        c.CurrentWeek,
+        c.LastWeekEndDate,
+        c.IsLastWeek
+),
+
+/* Identify schools where the non-standard New Year has crossed */
+NonStandardNYBase AS
+(
+    SELECT
+        UPPER(TRIM(schoolcode)) AS schoolcode,
+        MAX(fiscalWeek) AS MaxFiscalWeek
+
+    FROM conformed.enrolment_period_term_mapping
+
+    WHERE schoolWeek = 1
+
+    GROUP BY UPPER(TRIM(schoolcode))
+),
+
+NonStandardNYCrossed AS
+(
+    SELECT
+        n.schoolcode,
+        n.MaxFiscalWeek AS fiscalWeek,
+        1 AS year_offset,
+
+        CASE
+            WHEN fw.week >= n.MaxFiscalWeek THEN 1
+            ELSE 0
+        END AS ny_crossed
+
+    FROM NonStandardNYBase n
+
+    CROSS JOIN FY_Week fw
+),
+
+/* =========================================================
+   STANDARD ENQUIRIES
+   ========================================================= */
+
+Enquiries_Standard AS
+(
+    SELECT
+        UPPER(TRIM(o.schoolcode)) AS schoolcode,
+
+        o.enrolmentYearShort AS enrolmentYear,
+
+        o.enrolementPeriod,
+
+        DATE_TRUNC(
+            'MONTH',
+            CAST(o.LeadSubmissionDate AS DATE)
+        ) AS EnquiryMonth,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadiseDivision)) = 'unassinged'
+                THEN 'Other'
+            ELSE o.standadiseDivision
+        END AS division,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadisegrade)) = 'unassinged'
+                THEN 'Other'
+            ELSE o.standadisegrade
+        END AS yeargrade,
+
+        m.nationalityStandard,
+        m.localExpact,
+
+        o.ownerInitials,
+        o.onwerName,
+        o.onwerisactive,
+
+        COUNT(DISTINCT o.opp_id) AS running_total,
+
+        'enquires' AS type,
+        'Standard' AS LogicType
+
+    FROM conformed.dimopprtunityenrolment_v3_materialized_view o
+
+    CROSS JOIN EquivalentWeeks ew
+
+    LEFT JOIN conformed.vw_nationality_mapping m
+        ON UPPER(TRIM(m.natcode)) =
+           CONCAT(
+               UPPER(TRIM(o.schoolcode)),
+               UPPER(TRIM(o.childNationality))
+           )
+
+    LEFT JOIN NonStandardNYCrossed nsc
+        ON UPPER(TRIM(nsc.schoolcode)) =
+           UPPER(TRIM(o.schoolcode))
+
+    WHERE o.LeadSubmissionDate IS NOT NULL
+
+      AND CAST(o.LeadSubmissionDate AS DATE) >= DATE '2017-08-28'
+
+      /* Original enrolment year eligibility */
+      AND o.enrolmentYearShort <=
+          CASE
+              WHEN ew.IsLastWeek = 1 THEN
+                  CASE
+                      WHEN nsc.ny_crossed = 1
+                          THEN ew.CurrentFiscalYear
+                               + 1
+                               + COALESCE(nsc.year_offset, 0)
+
+                      ELSE ew.CurrentFiscalYear
+                           + COALESCE(nsc.year_offset, 0)
+                  END
+
+              ELSE ew.CurrentFiscalYear - 1
+          END
+
+      /* Original equivalent-week date eligibility */
+      AND CAST(o.LeadSubmissionDate AS DATE) <=
+          CASE
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 5
+                  THEN ew.PreviousYear5EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 4
+                  THEN ew.PreviousYear4EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 3
+                  THEN ew.PreviousYear3EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 2
+                  THEN ew.PreviousYear2EndDate
+
+              WHEN o.enrolmentYearShort =
+                   ew.CurrentFiscalYear - 1
+                  THEN ew.PreviousYear1EndDate
+
+              WHEN o.enrolmentYearShort >=
+                   ew.CurrentFiscalYear
+                  THEN ew.CurrentYearEndDate
+          END
+
+    GROUP BY ALL
+),
+
+/* =========================================================
+   NEW YEAR COMPARISON ENQUIRIES
+   ========================================================= */
+
+Enquiries_NYComparison AS
+(
+    SELECT
+        UPPER(TRIM(o.schoolcode)) AS schoolcode,
+
+        o.enrolmentYearShort AS enrolmentYear,
+
+        o.enrolementPeriod,
+
+        DATE_TRUNC(
+            'MONTH',
+            CAST(o.LeadSubmissionDate AS DATE)
+        ) AS EnquiryMonth,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadiseDivision)) = 'unassinged'
+                THEN 'Other'
+            ELSE o.standadiseDivision
+        END AS division,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadisegrade)) = 'unassinged'
+                THEN 'Other'
+            ELSE o.standadisegrade
+        END AS yeargrade,
+
+        m.nationalityStandard,
+        m.localExpact,
+
+        o.ownerInitials,
+        o.onwerName,
+        o.onwerisactive,
+
+        COUNT(DISTINCT o.opp_id) AS running_total,
+
+        'enquires' AS type,
+        'Ny_comparison' AS LogicType
+
+    FROM conformed.dimopprtunityenrolment_v3_materialized_view o
+
+    CROSS JOIN EquivalentWeeks ew
+
+    LEFT JOIN conformed.vw_nationality_mapping m
+        ON UPPER(TRIM(m.natcode)) =
+           CONCAT(
+               UPPER(TRIM(o.schoolcode)),
+               UPPER(TRIM(o.childNationality))
+           )
+
+    LEFT JOIN NonStandardNYCrossed nsc
+        ON UPPER(TRIM(nsc.schoolcode)) =
+           UPPER(TRIM(o.schoolcode))
+
+    WHERE o.LeadSubmissionDate IS NOT NULL
+
+      AND CAST(o.LeadSubmissionDate AS DATE) >= DATE '2017-08-28'
+
+      AND ew.IsLastWeek = 1
+
+      AND
+      (
+          /* Standard school: next enrolment year */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear + 1
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.CurrentYearEndDate
+              AND nsc.schoolcode IS NULL
+          )
+
+          OR
+
+          /* Standard school: current enrolment year */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.PreviousYear1EndDate
+              AND nsc.schoolcode IS NULL
+          )
+
+          OR
+
+          /* Non-standard school: next + 2 enrolment year */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear + 2
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.CurrentYearEndDate
+              AND nsc.ny_crossed = 1
+          )
+
+          OR
+
+          /* Non-standard school: next enrolment year */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear + 1
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.PreviousYear1EndDate
+              AND nsc.ny_crossed = 1
+          )
+
+          OR
+
+          /* Non-standard school: next enrolment year */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear + 1
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.CurrentYearEndDate
+              AND nsc.ny_crossed = 0
+              AND nsc.schoolcode IS NOT NULL
+          )
+
+          OR
+
+          /* Kept as written in your original script */
+          (
+              o.enrolmentYearShort = ew.CurrentFiscalYear
+              AND CAST(o.LeadSubmissionDate AS DATE)
+                  <= ew.PreviousYear1EndDate
+              AND nsc.ny_crossed = 0
+              AND nsc.schoolcode IS NULL
+          )
+      )
+
+    GROUP BY ALL
+),
+
+/* Combine Standard and NY Comparison */
+Enquiries AS
+(
+    SELECT *
+    FROM Enquiries_Standard
+
+    UNION ALL
+
+    SELECT *
+    FROM Enquiries_NYComparison
+)
+
+/* =========================================================
+   FINAL MONTHLY OUTPUT
+   ========================================================= */
+
+SELECT
+    schoolcode,
+    enrolmentYear,
+    enrolementPeriod,
+    EnquiryMonth,
+
+    division,
+    yeargrade,
+
+    nationalityStandard,
+    localExpact,
+
+    ownerInitials,
+    onwerName,
+    onwerisactive,
+
+    running_total AS Enquiries,
+
+    type,
+    LogicType,
+
+    CONCAT(schoolcode, enrolmentYear) AS EnrolmentYearKey
+
+FROM Enquiries
+
+ORDER BY
+    schoolcode,
+    enrolmentYear,
+    EnquiryMonth,
+    enrolementPeriod,
+    division,
+    yeargrade,
+    nationalityStandard,
+    localExpact,
+    ownerInitials,
+    onwerName,
+    onwerisactive,
+    LogicType;
