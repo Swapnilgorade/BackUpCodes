@@ -1,3 +1,305 @@
+
+WITH source_data AS
+(
+    SELECT
+        TRIM(Time) AS time_week,
+        UPPER(TRIM(fweek)) AS fweek,
+        LOWER(TRIM(accountclassifed)) AS account_classified,
+        TRIM(accout) AS account_id,
+        LOWER(
+            REGEXP_REPLACE(TRIM(flow), '[ _-]', '')
+        ) AS flow_type,
+        ud3
+    FROM confromed.vw_factfteactualsfull_v2
+    WHERE fweek RLIKE '^[0-9]{4}[Ww][0-9]{1,2}$'
+),
+
+-- 1. Calculate ISO week start and end dates
+week_mapping AS
+(
+    SELECT
+        *,
+        CAST(SUBSTRING(fweek, 1, 4) AS INT) AS iso_year,
+        CAST(SUBSTRING(fweek, 6) AS INT) AS week_number,
+
+        DATE_ADD(
+            CAST(
+                DATE_TRUNC(
+                    'WEEK',
+                    MAKE_DATE(
+                        CAST(SUBSTRING(fweek, 1, 4) AS INT),
+                        1,
+                        4
+                    )
+                ) AS DATE
+            ),
+            (CAST(SUBSTRING(fweek, 6) AS INT) - 1) * 7
+        ) AS week_start_date
+
+    FROM source_data
+),
+
+weekly_data AS
+(
+    SELECT
+        *,
+        DATE_ADD(week_start_date, 6) AS week_end_date,
+
+        CASE
+            WHEN MONTH(week_start_date) >= 9
+                THEN YEAR(week_start_date) + 1
+            ELSE YEAR(week_start_date)
+        END AS academic_year
+
+    FROM week_mapping
+),
+
+-- 2. Identify date range for snapshot generation
+date_parameters AS
+(
+    SELECT
+        MIN(week_end_date) AS min_week_date,
+        MAX(week_end_date) AS max_week_date
+    FROM weekly_data
+),
+
+snapshot_parameters AS
+(
+    SELECT
+        MAKE_DATE(
+            CASE
+                WHEN MONTH(min_week_date) >= 9
+                    THEN YEAR(min_week_date)
+                ELSE YEAR(min_week_date) - 1
+            END,
+            9,
+            15
+        ) AS first_snapshot,
+
+        GREATEST(
+            MAKE_DATE(
+                YEAR(max_week_date),
+                MONTH(max_week_date),
+                15
+            ),
+            MAKE_DATE(
+                CASE
+                    WHEN MONTH(min_week_date) >= 9
+                        THEN YEAR(min_week_date)
+                    ELSE YEAR(min_week_date) - 1
+                END,
+                9,
+                15
+            )
+        ) AS last_snapshot
+
+    FROM date_parameters
+),
+
+-- 3. Generate snapshots dynamically
+snapshot_calendar AS
+(
+    SELECT
+        EXPLODE(
+            SEQUENCE(
+                first_snapshot,
+                last_snapshot,
+                INTERVAL 1 MONTH
+            )
+        ) AS snapshot_date
+    FROM snapshot_parameters
+),
+
+snapshot_periods AS
+(
+    SELECT
+        snapshot_date,
+
+        GREATEST(
+            MAKE_DATE(
+                CASE
+                    WHEN MONTH(snapshot_date) >= 9
+                        THEN YEAR(snapshot_date)
+                    ELSE YEAR(snapshot_date) - 1
+                END,
+                9,
+                1
+            ),
+            DATE_ADD(
+                ADD_MONTHS(snapshot_date, -1),
+                1
+            )
+        ) AS period_start_date,
+
+        CASE
+            WHEN MONTH(snapshot_date) >= 9
+                THEN YEAR(snapshot_date) + 1
+            ELSE YEAR(snapshot_date)
+        END AS academic_year
+
+    FROM snapshot_calendar
+),
+
+-- 4. Assign weekly records to snapshot periods
+snapshot_assignment AS
+(
+    SELECT
+        s.snapshot_date,
+        s.academic_year,
+        w.week_end_date,
+        w.account_classified,
+        w.account_id,
+        w.flow_type,
+        w.ud3
+
+    FROM snapshot_periods s
+
+    LEFT JOIN weekly_data w
+        ON w.week_end_date >= s.period_start_date
+       AND w.week_end_date <= s.snapshot_date
+       AND w.academic_year = s.academic_year
+),
+
+-- 5. Calculate monthly snapshot switcher counts
+monthly_switchers AS
+(
+    SELECT
+        snapshot_date,
+        academic_year,
+
+        COUNT(
+            DISTINCT CASE
+                WHEN account_classified = 'switcher in'
+                THEN account_id
+            END
+        ) AS switcher_in,
+
+        COUNT(
+            DISTINCT CASE
+                WHEN account_classified = 'leaver'
+                THEN account_id
+            END
+        ) AS leavers,
+
+        COUNT(
+            DISTINCT CASE
+                WHEN flow_type = 'earlyentry'
+                THEN account_id
+            END
+        ) AS early_entry,
+
+        COUNT(
+            DISTINCT CASE
+                WHEN flow_type = 'relocation'
+                THEN account_id
+            END
+        ) AS relocation
+
+    FROM snapshot_assignment
+    GROUP BY
+        snapshot_date,
+        academic_year
+),
+
+-- 6. Calculate monthly net switcher
+monthly_net_switcher AS
+(
+    SELECT
+        *,
+
+        leavers - early_entry - relocation
+            AS switcher_out,
+
+        switcher_in -
+        (leavers - early_entry - relocation)
+            AS net_switcher
+
+    FROM monthly_switchers
+),
+
+-- 7. Calculate current academic year's running total
+ty_running AS
+(
+    SELECT
+        *,
+
+        SUM(net_switcher) OVER
+        (
+            PARTITION BY academic_year
+            ORDER BY snapshot_date
+            ROWS BETWEEN UNBOUNDED PRECEDING
+                     AND CURRENT ROW
+        ) AS ty_fytd_net_switcher
+
+    FROM monthly_net_switcher
+),
+
+-- 8. Calculate previous academic year's complete total
+ly_full_year AS
+(
+    SELECT
+        academic_year,
+        SUM(net_switcher) AS ly_full_year_net_switcher
+
+    FROM monthly_net_switcher
+    GROUP BY academic_year
+)
+
+-- 9. Final output
+SELECT
+    ty.snapshot_date,
+    ty.academic_year,
+
+    ty.switcher_in,
+    ty.leavers,
+    ty.early_entry,
+    ty.relocation,
+    ty.switcher_out,
+    ty.net_switcher,
+
+    ty.ty_fytd_net_switcher,
+
+    COALESCE(
+        ly.ly_full_year_net_switcher,
+        0
+    ) AS ly_full_year_net_switcher,
+
+    CASE
+        WHEN COALESCE(
+            ly.ly_full_year_net_switcher, 0
+        ) = 0
+        THEN NULL
+
+        ELSE ROUND(
+            (
+                ty.ty_fytd_net_switcher * 1.0 /
+                ly.ly_full_year_net_switcher
+            ) - 1,
+            4
+        ) * 100
+    END AS switcher_variance_pct
+
+
+FROM ty_running ty
+
+LEFT JOIN ly_full_year ly
+    ON ly.academic_year = ty.academic_year - 1
+
+ORDER BY ty.snapshot_date;
+
+-----------------
+
+
+
+
+
+
+
+
+
+
+
+
 WITH TeacherMonthly AS (
 
     SELECT
