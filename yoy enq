@@ -1,4 +1,515 @@
 
+WITH
+
+-- ============================================================
+-- 1. SNAPSHOT CALENDAR
+-- Every snapshot is generated on the 15th.
+-- Period: Previous month 15th to current month 14th.
+-- ============================================================
+
+Snapshot_Calendar AS
+(
+    SELECT
+        snapshot_date,
+
+        ADD_MONTHS(snapshot_date, -1) AS period_start_date,
+
+        DATE_SUB(snapshot_date, 1) AS period_end_date,
+
+        CASE
+            WHEN MONTH(snapshot_date) >= 9
+                THEN YEAR(snapshot_date) + 1
+            ELSE YEAR(snapshot_date)
+        END AS fiscal_year,
+
+        CASE
+            WHEN MONTH(snapshot_date) >= 9
+                THEN MONTH(snapshot_date) - 8
+            ELSE MONTH(snapshot_date) + 4
+        END AS fiscal_month
+
+    FROM
+    (
+        SELECT
+            EXPLODE(
+                SEQUENCE(
+                    DATE('2017-09-15'),
+
+                    CASE
+                        WHEN CURRENT_DATE() >=
+                             MAKE_DATE(
+                                 YEAR(CURRENT_DATE()),
+                                 MONTH(CURRENT_DATE()),
+                                 15
+                             )
+                        THEN MAKE_DATE(
+                                 YEAR(CURRENT_DATE()),
+                                 MONTH(CURRENT_DATE()),
+                                 15
+                             )
+                        ELSE ADD_MONTHS(
+                                 MAKE_DATE(
+                                     YEAR(CURRENT_DATE()),
+                                     MONTH(CURRENT_DATE()),
+                                     15
+                                 ), -1
+                             )
+                    END,
+
+                    INTERVAL 1 MONTH
+                )
+            ) AS snapshot_date
+    )
+),
+
+-- ============================================================
+-- 2. SCHOOL TRANSITION WEEK
+-- Retain the school-specific mapping from the original query.
+-- ============================================================
+
+School_Transition_Week AS
+(
+    SELECT
+        UPPER(TRIM(schoolcode)) AS schoolcode,
+
+        MAX(CAST(fiscalWeek AS INT)) AS transition_week
+
+    FROM conformed.enrolment_period_term_mapping
+
+    WHERE schoolWeek = 1
+
+    GROUP BY
+        UPPER(TRIM(schoolcode))
+),
+
+-- ============================================================
+-- 3. FISCAL YEAR CALENDAR
+-- Map each school's transition week to its transition date.
+-- ============================================================
+
+School_Transition AS
+(
+    SELECT
+        st.schoolcode,
+
+        cal.fiscal_year,
+
+        st.transition_week,
+
+        MAX(cal.weekEndDate) AS transition_date
+
+    FROM School_Transition_Week st
+
+    INNER JOIN conformed.vw_fy_calender_mac cal
+        ON CAST(cal.week AS INT) = st.transition_week
+
+    GROUP BY
+        st.schoolcode,
+        cal.fiscal_year,
+        st.transition_week
+),
+
+-- ============================================================
+-- 4. BASE OPPORTUNITY DATA
+-- Calculate the academic year of lead submission.
+-- ============================================================
+
+Opportunity_Base AS
+(
+    SELECT
+        UPPER(TRIM(o.schoolcode)) AS schoolcode,
+
+        o.opp_id,
+
+        o.enrolmentYearShort AS enrolmentYear,
+
+        o.enrolementPeriod,
+
+        o.leadSubmissionDate,
+
+        CASE
+            WHEN MONTH(o.leadSubmissionDate) >= 9
+                THEN YEAR(o.leadSubmissionDate) + 1
+            ELSE YEAR(o.leadSubmissionDate)
+        END AS leadFiscalYear,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadiseDivision)) = 'unassinged'
+                THEN 'other'
+            ELSE o.standadiseDivision
+        END AS division,
+
+        CASE
+            WHEN LOWER(TRIM(o.standadisegrade)) = 'unassinged'
+                THEN 'other'
+            ELSE o.standadisegrade
+        END AS yeargrade,
+
+        m.nationalityStandard,
+
+        m.localExpact,
+
+        o.ownerInitials,
+
+        o.onwerName,
+
+        o.onwerisactive
+
+    FROM conformed.dimopprtunityenrolment_v3_materialized_view o
+
+    LEFT JOIN conformed.vw_nationality_mapping m
+
+        ON UPPER(TRIM(m.natcode)) =
+           CONCAT(
+               UPPER(TRIM(o.schoolcode)),
+               UPPER(TRIM(o.childNationality))
+           )
+
+    WHERE o.leadSubmissionDate IS NOT NULL
+
+      AND o.leadSubmissionDate >= DATE('2017-08-28')
+),
+
+-- ============================================================
+-- 5. APPLY STANDARD / NY COMPARISON LOGIC
+--
+-- Standard:
+-- Enrolment year = lead fiscal year.
+-- Lead submitted before school transition.
+--
+-- NY Comparison:
+-- Enrolment year = lead fiscal year + 1.
+-- Lead submitted on/after school transition.
+-- ============================================================
+
+Opportunity_Classification AS
+(
+    SELECT
+        o.*,
+
+        st.transition_date,
+
+        CASE
+
+            WHEN st.transition_date IS NULL
+                THEN 'Standard'
+
+            WHEN o.leadSubmissionDate < st.transition_date
+                AND o.enrolmentYear = o.leadFiscalYear
+                THEN 'Standard'
+
+            WHEN o.leadSubmissionDate >= st.transition_date
+                AND o.enrolmentYear = o.leadFiscalYear + 1
+                THEN 'NY_Comparison'
+
+            ELSE NULL
+
+        END AS LogicType
+
+    FROM Opportunity_Base o
+
+    LEFT JOIN School_Transition st
+
+        ON st.schoolcode = o.schoolcode
+
+       AND st.fiscal_year = o.leadFiscalYear
+),
+
+-- ============================================================
+-- 6. MONTHLY SNAPSHOT OPPORTUNITIES
+-- Count opportunities between 15th and 14th.
+-- ============================================================
+
+Snapshot_Opportunity AS
+(
+    SELECT
+        sc.snapshot_date,
+
+        sc.period_start_date,
+
+        sc.period_end_date,
+
+        sc.fiscal_year,
+
+        sc.fiscal_month,
+
+        o.schoolcode,
+
+        o.enrolmentYear,
+
+        o.enrolementPeriod,
+
+        o.division,
+
+        o.yeargrade,
+
+        o.nationalityStandard,
+
+        o.localExpact,
+
+        o.ownerInitials,
+
+        o.onwerName,
+
+        o.onwerisactive,
+
+        o.LogicType,
+
+        o.opp_id
+
+    FROM Snapshot_Calendar sc
+
+    INNER JOIN Opportunity_Classification o
+
+        ON o.leadSubmissionDate >= sc.period_start_date
+
+       AND o.leadSubmissionDate < sc.snapshot_date
+
+       AND o.LogicType IS NOT NULL
+
+),
+
+-- ============================================================
+-- 7. MONTHLY ENQUIRIES
+-- Distinct opportunity count at required dimensions.
+-- ============================================================
+
+Monthly_Enquiries AS
+(
+    SELECT
+
+        snapshot_date,
+
+        period_start_date,
+
+        period_end_date,
+
+        fiscal_year,
+
+        fiscal_month,
+
+        schoolcode,
+
+        enrolmentYear,
+
+        enrolementPeriod,
+
+        division,
+
+        yeargrade,
+
+        nationalityStandard,
+
+        localExpact,
+
+        ownerInitials,
+
+        onwerName,
+
+        onwerisactive,
+
+        LogicType,
+
+        COUNT(DISTINCT opp_id) AS MonthlyEnquiries
+
+    FROM Snapshot_Opportunity
+
+    GROUP BY ALL
+),
+
+-- ============================================================
+-- 8. FYTD ENQUIRIES
+-- September starts fiscal month 1.
+-- ============================================================
+
+FYTD_Enquiries AS
+(
+    SELECT
+
+        *,
+
+        SUM(MonthlyEnquiries) OVER
+        (
+            PARTITION BY
+
+                fiscal_year,
+
+                schoolcode,
+
+                enrolmentYear,
+
+                enrolementPeriod,
+
+                division,
+
+                yeargrade,
+
+                nationalityStandard,
+
+                localExpact,
+
+                ownerInitials,
+
+                onwerName,
+
+                onwerisactive,
+
+                LogicType
+
+            ORDER BY fiscal_month
+
+            ROWS BETWEEN UNBOUNDED PRECEDING
+                     AND CURRENT ROW
+
+        ) AS FYTDEnquiries
+
+    FROM Monthly_Enquiries
+),
+
+-- ============================================================
+-- 9. PREVIOUS YEAR FYTD
+-- Match previous fiscal year and previous enrolment cohort.
+-- ============================================================
+
+YoY_Comparison AS
+(
+    SELECT
+
+        current_year.*,
+
+        COALESCE(
+            previous_year.FYTDEnquiries,
+            0
+        ) AS PreviousFYTDEnquiries,
+
+        CASE
+
+            WHEN previous_year.FYTDEnquiries IS NULL
+                THEN NULL
+
+            WHEN previous_year.FYTDEnquiries = 0
+                THEN NULL
+
+            ELSE
+
+                (
+                    current_year.FYTDEnquiries
+                    - previous_year.FYTDEnquiries
+                ) * 100.0
+
+                / previous_year.FYTDEnquiries
+
+        END AS EnquiriesYoYPercentage
+
+    FROM FYTD_Enquiries current_year
+
+    LEFT JOIN FYTD_Enquiries previous_year
+
+        ON current_year.fiscal_year =
+           previous_year.fiscal_year + 1
+
+       AND current_year.fiscal_month =
+           previous_year.fiscal_month
+
+       AND current_year.schoolcode =
+           previous_year.schoolcode
+
+       AND current_year.enrolmentYear =
+           previous_year.enrolmentYear + 1
+
+       AND current_year.enrolementPeriod
+           <=> previous_year.enrolementPeriod
+
+       AND current_year.division
+           <=> previous_year.division
+
+       AND current_year.yeargrade
+           <=> previous_year.yeargrade
+
+       AND current_year.nationalityStandard
+           <=> previous_year.nationalityStandard
+
+       AND current_year.localExpact
+           <=> previous_year.localExpact
+
+       AND current_year.ownerInitials
+           <=> previous_year.ownerInitials
+
+       AND current_year.onwerName
+           <=> previous_year.onwerName
+
+       AND current_year.onwerisactive
+           <=> previous_year.onwerisactive
+
+       AND current_year.LogicType =
+           previous_year.LogicType
+)
+
+-- ============================================================
+-- 10. FINAL OUTPUT
+-- ============================================================
+
+SELECT
+
+    snapshot_date AS SnapshotDate,
+
+    period_start_date AS PeriodStartDate,
+
+    period_end_date AS PeriodEndDate,
+
+    fiscal_year AS FiscalYear,
+
+    CONCAT('FY', fiscal_year) AS FiscalYearLabel,
+
+    fiscal_month AS FiscalMonth,
+
+    schoolcode AS SchoolCode,
+
+    enrolmentYear,
+
+    CONCAT('FY', enrolmentYear) AS EnrolmentYearLabel,
+
+    enrolementPeriod,
+
+    division,
+
+    yeargrade,
+
+    nationalityStandard,
+
+    localExpact,
+
+    ownerInitials,
+
+    onwerName,
+
+    onwerisactive,
+
+    LogicType,
+
+    MonthlyEnquiries,
+
+    FYTDEnquiries,
+
+    PreviousFYTDEnquiries,
+
+    EnquiriesYoYPercentage
+
+FROM YoY_Comparison
+
+ORDER BY
+
+    schoolcode,
+
+    snapshot_date,
+
+    enrolmentYear,
+
+    LogicType;
+
+
+
+-------------------------- ** ----------------------------
 WITH Parameters AS (
     SELECT 2026 AS SelectedYear
 ),
